@@ -67,10 +67,8 @@ set dhcp.{{ vlan.name }}.leasetime='12h'
 set dhcp.{{ vlan.name }}.dhcpv6='server'
 set dhcp.{{ vlan.name }}.ra='server'
 set dhcp.{{ vlan.name }}.ra_slaac='1'
-{% if vlan.ip6class is defined and vlan.ip6class == 'local' %}
-set dhcp.{{ vlan.name }}.ra_default='0'
-{% endif %}
-add_list dhcp.{{ vlan.name }}.ra_flags='managed-config'
+set dhcp.{{ vlan.name }}.ra_offlink='1'
+set dhcp.{{ vlan.name }}.ndp='relay'
 add_list dhcp.{{ vlan.name }}.ra_flags='other-config'
 {% endfor %}
 

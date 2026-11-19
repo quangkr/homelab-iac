@@ -16,6 +16,8 @@ inventory.yml
 roles/common/tasks/main.yml
 roles/common/templates/uci_common.j2
 roles/core_router/tasks/main.yml
+roles/core_router/templates/ipv6_all_vlans.hotplug.j2
+roles/core_router/templates/ipv6_all_vlans.init.j2
 roles/core_router/templates/uci_core.j2
 roles/ddns/tasks/main.yml
 roles/ddns/templates/uci_ddns.j2

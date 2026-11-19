@@ -30,17 +30,20 @@ Architectural rules, hardware constraints, and conventions for AI assistants wor
 4. Dual Package Manager Support (`apk` + `opkg`):
    - Always check `command -v apk >/dev/null 2>&1` before falling back to `opkg` (supports OpenWrt 23.05 `opkg` and 24.10+ / snapshots `apk`).
 5. Network & Firewall Segmentation:
-   - VLAN 10 (`lan`, `192.168.10.0/24`): Management + full access (includes `wg0`, `192.168.9.0/24`). Only VLAN with GUA + ULA (ISP delegates single `/64`).
-   - VLAN 20 (`lab`, `.20.0/24`): WAN + `iot` only. ULA only (`ip6class: 'local'`, `ra_default '0'`).
-   - VLAN 30 (`guest`, `.30.0/24`): WAN + `lab` only. ULA only (`ip6class: 'local'`, `ra_default '0'`).
-   - VLAN 40 (`iot`, `.40.0/24`): Isolated, no WAN. ULA only (`ip6class: 'local'`, `ra_default '0'`).
-   - VLAN 41 (`iot_pub`, `.41.0/24`): WAN only, isolated. ULA only (`ip6class: 'local'`, `ra_default '0'`).
+   - All VLANs (10, 20, 30, 40, 41): Provide both public GUA (`2000::/3`) and private ULA (`fd00::/8`) via SLAAC (`ra='server'`, `ra_slaac='1'`, `ra_offlink='1'`, `ndp='relay'`). Fully supports SLAAC-only clients (e.g. Android) with positive router lifetime (1800s) and RDNSS.
+   - VLAN 10 (`lan`, `192.168.10.0/24`): Management + full access (includes `wg0`, `192.168.9.0/24`).
+   - VLAN 20 (`lab`, `.20.0/24`): WAN + `iot` only. Isolated from other VLANs.
+   - VLAN 30 (`guest`, `.30.0/24`): WAN + `lab` only.
+   - VLAN 40 (`iot`, `.40.0/24`): Isolated, no WAN access (firewall drops outbound WAN).
+   - VLAN 41 (`iot_pub`, `.41.0/24`): WAN only, isolated from other VLANs.
    - No blanket `wan -> lab` forwarding. IPv4 uses `redirect` (DNAT); IPv6 uses port `rule` with negative-netmask suffix (`::10/-64`).
 6. Split-Horizon DNS & Leak Prevention:
    - `dnsmasq` owns port 53 (`noresolv='1'`, `localuse='1'`). Static domains with `ip6: "::"` add `server=/<fqdn>/` returning `NODATA` for AAAA/HTTPS (type 65) to prevent public Cloudflare leaks.
    - `smartdns` runs on `127.0.0.1:5353` (`auto_set_dnsmasq='0'`) with Quad9 DoH/DoT + domain-set blocklists.
-7. Upstream ISP IPv6 Characteristics & DDNS:
-   - Single `/64` DHCPv6-PD delegation restricts public GUA to VLAN 10; other VLANs use private ULA.
+7. Upstream ISP IPv6 Characteristics, Multi-VLAN SLAAC & DDNS:
+   - Upstream ISP provides a single `/64` (via DHCPv6-PD or WAN RA SLAAC). `/etc/hotplug.d/iface/90-ipv6-all-vlans` and `/etc/init.d/ipv6-all-vlans` dynamically extract and assign the `/64` GUA prefix across all VLAN bridges (`br-lan.*`).
+   - `odhcpd` advertises both GUA and ULA subnets with `ra_offlink='1'` (L=0) forcing inter-host traffic via default router for firewall inspection, and `ndp='relay'` injects `/128` host routes for return path routing.
+   - On dynamic prefix renumbering, previous prefixes are deprecated with `preferred_lft 0 valid_lft 300` per RFC 7084 L-13, preventing client address blackholing.
    - WAN RA SLAAC on `wan6` is stable; DHCPv6-PD prefix can be intermittent across reconnects.
    - DDNS tracks `wan6` (`ip_source='network'`) via `ubus call network.interface.wan6 status`. Local routing/split-DNS relies on stable ULA (`network.globals.ula_prefix`).
 8. Upstream PPPoE WAN & Framing:

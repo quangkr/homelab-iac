@@ -1,0 +1,145 @@
+#!/bin/sh
+# /etc/hotplug.d/iface/90-ipv6-all-vlans
+# Automatically distribute ISP single /64 GUA prefix (DHCP-PD, WAN RA SLAAC, or default route)
+# to all internal VLAN bridges so SLAAC-only clients (e.g. Android) obtain both GUA and ULA.
+
+[ "$ACTION" = "ifup" -o "$ACTION" = "ifupdate" -o "$ACTION" = "ifdown" ] || exit 0
+case "$INTERFACE" in
+    wan|wan6) ;;
+    *) exit 0 ;;
+esac
+
+STATE_FILE="/tmp/run/ipv6_all_vlans_prefix"
+mkdir -p /tmp/run
+
+# On ifdown of WAN/WAN6: if both are down, withdraw assigned GUA addresses
+if [ "$ACTION" = "ifdown" ]; then
+    WAN_UP=$(ubus call network.interface.wan status 2>/dev/null | jsonfilter -e '@.up' 2>/dev/null)
+    WAN6_UP=$(ubus call network.interface.wan6 status 2>/dev/null | jsonfilter -e '@.up' 2>/dev/null)
+    if [ "$WAN_UP" != "true" -a "$WAN6_UP" != "true" ]; then
+        if [ -f "$STATE_FILE" ]; then
+            rm -f "$STATE_FILE"
+            for dev in $(ip -o link show 2>/dev/null | awk -F': ' '{print $2}' | cut -d'@' -f1 | grep -E '^br-lan\.[0-9]+$'); do
+                for old_ip in $(ip -6 -o addr show dev "$dev" scope global 2>/dev/null | awk '{print $4}' | grep -E '^[23]'); do
+                    ip -6 addr del "$old_ip" dev "$dev" 2>/dev/null || true
+                done
+            done
+            /etc/init.d/odhcpd reload 2>/dev/null || true
+        fi
+    fi
+    exit 0
+fi
+
+# Determine active GUA prefix from wan6/wan
+PREFIX=""
+
+# 1. Check DHCPv6-PD delegated prefix on wan6
+PD_ADDR=$(ubus call network.interface.wan6 status 2>/dev/null | jsonfilter -e '@["ipv6-prefix"][0].address' 2>/dev/null)
+PD_MASK=$(ubus call network.interface.wan6 status 2>/dev/null | jsonfilter -e '@["ipv6-prefix"][0].mask' 2>/dev/null)
+
+case "$PD_MASK" in
+    [0-9]|[0-9][0-9])
+        if [ -n "$PD_ADDR" ] && [ "$PD_MASK" -lt 64 ]; then
+            logger -t ipv6-all-vlans "Native IPv6 prefix delegation active ($PD_ADDR/$PD_MASK < 64). Yielding to netifd native assignment."
+            # Clean up state file and synthetic addresses from previous single /64 setup
+            if [ -f "$STATE_FILE" ]; then
+                OLD_PREFIX=$(cat "$STATE_FILE")
+                rm -f "$STATE_FILE"
+                if [ -n "$OLD_PREFIX" ]; then
+                    for dev in $(ip -o link show 2>/dev/null | awk -F': ' '{print $2}' | cut -d'@' -f1 | grep -E '^br-lan\.[0-9]+$'); do
+                        for old_ip in $(ip -6 -o addr show dev "$dev" scope global 2>/dev/null | awk '{print $4}' | grep -E '^[23]'); do
+                            ip -6 addr change "$old_ip" dev "$dev" preferred_lft 0 valid_lft 300 2>/dev/null || ip -6 addr del "$old_ip" dev "$dev" 2>/dev/null || true
+                        done
+                    done
+                    /etc/init.d/odhcpd reload 2>/dev/null || true
+                fi
+            fi
+            exit 0
+        fi
+        ;;
+esac
+
+if [ -n "$PD_ADDR" ] && [ -z "$PD_MASK" -o "$PD_MASK" = "64" ]; then
+    PREFIX="$PD_ADDR"
+fi
+
+# 2. Fallback to WAN RA SLAAC address on wan6 or wan
+if [ -z "$PREFIX" ]; then
+    RA_ADDR=$(ubus call network.interface.wan6 status 2>/dev/null | jsonfilter -e '@["ipv6-address"][0].address' 2>/dev/null)
+    [ -z "$RA_ADDR" ] && RA_ADDR=$(ubus call network.interface.wan status 2>/dev/null | jsonfilter -e '@["ipv6-address"][0].address' 2>/dev/null)
+    if [ -n "$RA_ADDR" ]; then
+        case "$RA_ADDR" in
+            2*|3*) PREFIX="$RA_ADDR" ;;
+        esac
+    fi
+fi
+
+# 3. Fallback to default route source prefix on pppoe-wan / wan
+if [ -z "$PREFIX" ]; then
+    RT_PREFIX=$(ip -6 route show default 2>/dev/null | awk '/from/ {for(i=1;i<=NF;i++) if($i=="from") print $(i+1)}' | head -n1)
+    if [ -n "$RT_PREFIX" ]; then
+        PREFIX="${RT_PREFIX%%/*}"
+    fi
+fi
+
+[ -z "$PREFIX" ] && exit 0
+
+# Normalize prefix to first 4 hextets (64 bits)
+NORMALIZED_PREFIX=$(awk -v ip="$PREFIX" 'BEGIN {
+    sub(/\/.*$/, "", ip)
+    if (ip ~ /::/) {
+        split(ip, parts, "::")
+        n1 = split(parts[1], left, ":")
+        if (parts[1] == "") n1 = 0
+        n2 = split(parts[2], right, ":")
+        if (parts[2] == "") n2 = 0
+        mid = ""
+        for (i = 1; i <= (8 - n1 - n2); i++) mid = mid (i > 1 ? ":0" : "0")
+        full = (n1 ? parts[1] ":" : "") mid (n2 ? ":" parts[2] : "")
+    } else {
+        full = ip
+    }
+    split(full, h, ":")
+    printf "%s:%s:%s:%s::\n", h[1], h[2], h[3], h[4]
+}')
+
+[ -z "$NORMALIZED_PREFIX" ] && exit 0
+
+OLD_PREFIX=""
+[ -f "$STATE_FILE" ] && OLD_PREFIX=$(cat "$STATE_FILE")
+
+# If prefix changed, deprecate previous prefix (RFC 7084 L-13 / RFC 8978)
+if [ -n "$OLD_PREFIX" -a "$OLD_PREFIX" != "$NORMALIZED_PREFIX" ]; then
+    logger -t ipv6-all-vlans "GUA prefix changed from '$OLD_PREFIX' to '$NORMALIZED_PREFIX': deprecating old prefix (preferred_lft 0, valid_lft 300)"
+    for dev in $(ip -o link show 2>/dev/null | awk -F': ' '{print $2}' | cut -d'@' -f1 | grep -E '^br-lan\.[0-9]+$'); do
+        for old_ip in $(ip -6 -o addr show dev "$dev" scope global 2>/dev/null | awk '{print $4}' | grep -E '^[23]'); do
+            ip -6 addr change "$old_ip" dev "$dev" preferred_lft 0 valid_lft 300 2>/dev/null || ip -6 addr del "$old_ip" dev "$dev" 2>/dev/null || true
+        done
+    done
+elif [ -z "$OLD_PREFIX" ]; then
+    # Pristine boot or unmanaged state: flush any stale GUA addresses
+    for dev in $(ip -o link show 2>/dev/null | awk -F': ' '{print $2}' | cut -d'@' -f1 | grep -E '^br-lan\.[0-9]+$'); do
+        for old_ip in $(ip -6 -o addr show dev "$dev" scope global 2>/dev/null | awk '{print $4}' | grep -E '^[23]'); do
+            ip -6 addr del "$old_ip" dev "$dev" 2>/dev/null || true
+        done
+    done
+fi
+
+echo "$NORMALIZED_PREFIX" > "$STATE_FILE"
+
+# Assign normalized GUA /64 to each VLAN bridge
+CHANGED=0
+for dev in $(ip -o link show 2>/dev/null | awk -F': ' '{print $2}' | cut -d'@' -f1 | grep -E '^br-lan\.[0-9]+$'); do
+    vlan_id="${dev#br-lan.}"
+    target_ip="${NORMALIZED_PREFIX}${vlan_id}:1/64"
+    CURRENT_GUA=$(ip -6 -o addr show dev "$dev" scope global 2>/dev/null | grep -v 'deprecated' | awk '{print $4}' | grep -E '^[23]' | head -n1)
+    if [ -z "$CURRENT_GUA" ]; then
+        logger -t ipv6-all-vlans "Assigning GUA $target_ip to $dev"
+        ip -6 addr add "$target_ip" dev "$dev" 2>/dev/null || true
+        CHANGED=1
+    fi
+done
+
+if [ "$CHANGED" -eq 1 ]; then
+    /etc/init.d/odhcpd reload 2>/dev/null || true
+fi

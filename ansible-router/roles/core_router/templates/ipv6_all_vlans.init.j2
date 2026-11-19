@@ -1,0 +1,15 @@
+#!/bin/sh /etc/rc.common
+START=99
+USE_PROCD=0
+
+start() {
+    ACTION="ifup" INTERFACE="wan6" /etc/hotplug.d/iface/90-ipv6-all-vlans
+}
+
+stop() {
+    ACTION="ifdown" INTERFACE="wan6" /etc/hotplug.d/iface/90-ipv6-all-vlans
+}
+
+restart() {
+    start
+}

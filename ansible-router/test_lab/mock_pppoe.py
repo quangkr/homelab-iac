@@ -309,8 +309,10 @@ class MockPPPoEServer:
             sess.lcp_server_acked = True
 
         elif code == ECHO_REQ:
-            # Echo-Reply
-            reply = struct.pack("!BBH", ECHO_REPLY, ident, length) + payload[4:length]
+            # Echo-Reply: RFC 1661 requires substituting peer magic number with receiver's magic number
+            server_magic = struct.pack("!I", 0x12345678)
+            echo_data = payload[8:length] if len(payload) >= 8 else b""
+            reply = struct.pack("!BBH", ECHO_REPLY, ident, len(server_magic) + len(echo_data) + 4) + server_magic + echo_data
             frame = self.build_pppoe_sess(sess.client_mac, sess.session_id, PPP_LCP, reply)
             self.send_frame(frame)
 

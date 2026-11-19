@@ -14,3 +14,40 @@
     dest_path: "/etc/ansible_uci/10_20_core_router.uci"
     file_mode: "0600"
     hide_log: true
+
+- name: Ensure hotplug and init directories exist
+  raw: mkdir -p /etc/hotplug.d/iface /etc/init.d
+  changed_when: false
+
+- name: Deploy IPv6 All-VLANs hotplug script
+  include_tasks: "{{ playbook_dir }}/tasks/deploy_template.yml"
+  vars:
+    template_src: "ipv6_all_vlans.hotplug.j2"
+    dest_path: "/etc/hotplug.d/iface/90-ipv6-all-vlans"
+    file_mode: "0755"
+
+- name: Deploy IPv6 All-VLANs init service
+  include_tasks: "{{ playbook_dir }}/tasks/deploy_template.yml"
+  vars:
+    template_src: "ipv6_all_vlans.init.j2"
+    dest_path: "/etc/init.d/ipv6-all-vlans"
+    file_mode: "0755"
+
+- name: Enable IPv6 All-VLANs service and register in sysupgrade
+  raw: |
+    set -e
+    /etc/init.d/ipv6-all-vlans enabled || /etc/init.d/ipv6-all-vlans enable
+    touch /etc/sysupgrade.conf
+    for f in /etc/hotplug.d/iface/90-ipv6-all-vlans /etc/init.d/ipv6-all-vlans; do
+      grep -qxF "$f" /etc/sysupgrade.conf || echo "$f" >> /etc/sysupgrade.conf
+    done
+  changed_when: false
+
+- name: Trigger IPv6 All-VLANs distribution if WAN is up
+  raw: |
+    WAN_UP=$(ubus call network.interface.wan status 2>/dev/null | jsonfilter -e '@.up' 2>/dev/null)
+    WAN6_UP=$(ubus call network.interface.wan6 status 2>/dev/null | jsonfilter -e '@.up' 2>/dev/null)
+    if [ "$WAN_UP" = "true" ] || [ "$WAN6_UP" = "true" ]; then
+      /etc/init.d/ipv6-all-vlans start
+    fi
+  changed_when: false
